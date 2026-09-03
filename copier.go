@@ -133,15 +133,15 @@ func WithCaseSensitive() OptionFunc {
 	}
 }
 
-func WithConverters(converters []TypeConverter) OptionFunc {
+func WithConverters(converters ...TypeConverter) OptionFunc {
 	return func(opt *Option) {
 		opt.Converters = converters
 	}
 }
 
-func WithFieldNameMapping(fieldNameMapping []FieldNameMapping) OptionFunc {
+func WithFieldNameMapping(fieldNameMappings ...FieldNameMapping) OptionFunc {
 	return func(opt *Option) {
-		opt.FieldNameMapping = fieldNameMapping
+		opt.FieldNameMapping = fieldNameMappings
 	}
 }
 
