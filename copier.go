@@ -3,6 +3,7 @@ package copier
 import (
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strconv"
@@ -722,7 +723,9 @@ func set(to, from reflect.Value, opt Option) (bool, error) {
 			return true, nil
 		}
 		if _, ok := to.Addr().Interface().(sql.Scanner); !ok && (toKind == reflect.Struct || toKind == reflect.Map || toKind == reflect.Slice) {
-			return false, nil
+			if !isStructStringConvertible(from, to) {
+				return false, nil
+			}
 		}
 	}
 
@@ -801,6 +804,11 @@ func set(to, from reflect.Value, opt Option) (bool, error) {
 	// from is ptr
 	if from.Kind() == reflect.Ptr {
 		return set(to, from.Elem(), opt)
+	}
+
+	// try struct <-> string conversion
+	if ok, err := setStructString(to, from); ok || err != nil {
+		return ok, err
 	}
 
 	return false, nil
@@ -1173,6 +1181,86 @@ func copyBaseSlice(from, to reflect.Value) (bool, error) {
 		return true, nil
 	}
 	return false, nil
+}
+
+func isStructStringConvertible(from, to reflect.Value) bool {
+	if !from.IsValid() || !to.IsValid() {
+		return false
+	}
+
+	fromType := from.Type()
+	for fromType.Kind() == reflect.Ptr {
+		fromType = fromType.Elem()
+	}
+	toType := to.Type()
+	for toType.Kind() == reflect.Ptr {
+		toType = toType.Elem()
+	}
+
+	timeType := reflect.TypeOf(time.Time{})
+	if fromType.Kind() == reflect.Struct && fromType != timeType && toType.Kind() == reflect.String {
+		return true
+	}
+	if fromType.Kind() == reflect.String && toType.Kind() == reflect.Struct && toType != timeType {
+		return true
+	}
+	return false
+}
+
+func setStructString(to, from reflect.Value) (bool, error) {
+	timeType := reflect.TypeOf(time.Time{})
+
+	if to.Kind() == reflect.String && from.Kind() == reflect.Struct && from.Type() != timeType {
+		if stringer, ok := toStringer(from); ok {
+			to.SetString(stringer.String())
+			return true, nil
+		}
+		if !from.CanInterface() {
+			return false, nil
+		}
+		data, err := json.Marshal(from.Interface())
+		if err != nil {
+			return false, err
+		}
+		to.SetString(string(data))
+		return true, nil
+	}
+
+	if from.Kind() == reflect.String && to.Kind() == reflect.Struct && to.Type() != timeType {
+		if !to.CanAddr() || !to.Addr().CanInterface() {
+			return false, nil
+		}
+		if err := json.Unmarshal([]byte(from.String()), to.Addr().Interface()); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	return false, nil
+}
+
+func toStringer(v reflect.Value) (fmt.Stringer, bool) {
+	if !v.IsValid() || !v.CanInterface() {
+		return nil, false
+	}
+	if s, ok := v.Interface().(fmt.Stringer); ok {
+		return s, true
+	}
+	if v.CanAddr() && v.Addr().CanInterface() {
+		if s, ok := v.Addr().Interface().(fmt.Stringer); ok {
+			return s, true
+		}
+	}
+	if v.Kind() == reflect.Struct {
+		// Make an addressable copy so pointer-receiver String methods also work
+		// when the source value itself is not addressable.
+		p := reflect.New(v.Type())
+		p.Elem().Set(v)
+		if s, ok := p.Interface().(fmt.Stringer); ok {
+			return s, true
+		}
+	}
+	return nil, false
 }
 
 func isPtrTimeType(t reflect.Type) bool {
