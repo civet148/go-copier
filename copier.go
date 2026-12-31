@@ -756,6 +756,14 @@ func set(to, from reflect.Value, opt Option) (bool, error) {
 		}
 	}
 
+	// try struct -> string conversion:
+	// String() first, then sql.Valuer, finally json.Marshal
+	if to.Kind() == reflect.String {
+		if ok, err := setStructToString(to, from); ok || err != nil {
+			return ok, err
+		}
+	}
+
 	// try Scanner
 	if toScanner, ok := to.Addr().Interface().(sql.Scanner); ok {
 		// `from`  -> `to`
@@ -806,8 +814,8 @@ func set(to, from reflect.Value, opt Option) (bool, error) {
 		return set(to, from.Elem(), opt)
 	}
 
-	// try struct <-> string conversion
-	if ok, err := setStructString(to, from); ok || err != nil {
+	// try string -> struct conversion
+	if ok, err := setStringToStruct(to, from); ok || err != nil {
 		return ok, err
 	}
 
@@ -1207,36 +1215,98 @@ func isStructStringConvertible(from, to reflect.Value) bool {
 	return false
 }
 
-func setStructString(to, from reflect.Value) (bool, error) {
+func setStructToString(to, from reflect.Value) (bool, error) {
+	fromValue := from
+	for fromValue.Kind() == reflect.Ptr {
+		if fromValue.IsNil() {
+			return false, nil
+		}
+		fromValue = fromValue.Elem()
+	}
+	if fromValue.Kind() != reflect.Struct || fromValue.Type() == reflect.TypeOf(time.Time{}) {
+		return false, nil
+	}
+
+	// Stringer has the highest priority
+	if stringer, ok := toStringer(fromValue); ok {
+		to.SetString(stringer.String())
+		return true, nil
+	}
+
+	// sql.Valuer is the second choice; []byte values are converted to string
+	if valuer, ok := toValuer(fromValue); ok {
+		v, err := valuer.Value()
+		if err == nil {
+			if v == nil {
+				return true, nil
+			}
+			switch val := v.(type) {
+			case string:
+				to.SetString(val)
+				return true, nil
+			case []byte:
+				to.SetString(string(val))
+				return true, nil
+			default:
+				rv := reflect.ValueOf(v)
+				if rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8 {
+					b := make([]byte, rv.Len())
+					for i := 0; i < rv.Len(); i++ {
+						b[i] = byte(rv.Index(i).Uint())
+					}
+					to.SetString(string(b))
+					return true, nil
+				}
+			}
+		}
+	}
+
+	// fallback to JSON serialization
+	if !fromValue.CanInterface() {
+		return false, nil
+	}
+	data, err := json.Marshal(fromValue.Interface())
+	if err != nil {
+		return false, err
+	}
+	to.SetString(string(data))
+	return true, nil
+}
+
+func setStringToStruct(to, from reflect.Value) (bool, error) {
 	timeType := reflect.TypeOf(time.Time{})
-
-	if to.Kind() == reflect.String && from.Kind() == reflect.Struct && from.Type() != timeType {
-		if stringer, ok := toStringer(from); ok {
-			to.SetString(stringer.String())
-			return true, nil
-		}
-		if !from.CanInterface() {
-			return false, nil
-		}
-		data, err := json.Marshal(from.Interface())
-		if err != nil {
-			return false, err
-		}
-		to.SetString(string(data))
-		return true, nil
+	if from.Kind() != reflect.String || to.Kind() != reflect.Struct || to.Type() == timeType {
+		return false, nil
 	}
-
-	if from.Kind() == reflect.String && to.Kind() == reflect.Struct && to.Type() != timeType {
-		if !to.CanAddr() || !to.Addr().CanInterface() {
-			return false, nil
-		}
-		if err := json.Unmarshal([]byte(from.String()), to.Addr().Interface()); err != nil {
-			return false, err
-		}
-		return true, nil
+	if !to.CanAddr() || !to.Addr().CanInterface() {
+		return false, nil
 	}
+	if err := json.Unmarshal([]byte(from.String()), to.Addr().Interface()); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 
-	return false, nil
+func toValuer(v reflect.Value) (driver.Valuer, bool) {
+	if !v.IsValid() || !v.CanInterface() {
+		return nil, false
+	}
+	if valuer, ok := v.Interface().(driver.Valuer); ok {
+		return valuer, true
+	}
+	if v.CanAddr() && v.Addr().CanInterface() {
+		if valuer, ok := v.Addr().Interface().(driver.Valuer); ok {
+			return valuer, true
+		}
+	}
+	if v.Kind() == reflect.Struct {
+		p := reflect.New(v.Type())
+		p.Elem().Set(v)
+		if valuer, ok := p.Interface().(driver.Valuer); ok {
+			return valuer, true
+		}
+	}
+	return nil, false
 }
 
 func toStringer(v reflect.Value) (fmt.Stringer, bool) {

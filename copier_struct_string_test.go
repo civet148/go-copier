@@ -1,6 +1,8 @@
 package copier_test
 
 import (
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"testing"
 
@@ -131,6 +133,119 @@ func TestStructStringerHasPriority(t *testing.T) {
 	}
 	if dst.Pointer != "pointer:B" {
 		t.Fatalf("pointer stringer not used, got %q", dst.Pointer)
+	}
+}
+
+type stringerAndValuer struct {
+	Name string
+}
+
+func (s stringerAndValuer) String() string {
+	return "stringer:" + s.Name
+}
+
+func (s stringerAndValuer) Value() (driver.Value, error) {
+	return []byte("valuer:" + s.Name), nil
+}
+
+type valuerOnly struct {
+	Name string
+}
+
+func (v valuerOnly) Value() (driver.Value, error) {
+	return []byte("valuer:" + v.Name), nil
+}
+
+type pointerValuerOnly struct {
+	Name string
+}
+
+func (v *pointerValuerOnly) Value() (driver.Value, error) {
+	return "pointer-valuer:" + v.Name, nil
+}
+
+type rawValuer []byte
+
+func (r rawValuer) Value() (driver.Value, error) {
+	return []byte(r), nil
+}
+
+func TestStructToStringPriority(t *testing.T) {
+	t.Run("Stringer before Valuer", func(t *testing.T) {
+		src := struct {
+			Field stringerAndValuer
+		}{Field: stringerAndValuer{Name: "n"}}
+		var dst struct{ Field string }
+		if err := copier.Copy(&dst, src); err != nil {
+			t.Fatal(err)
+		}
+		if dst.Field != "stringer:n" {
+			t.Fatalf("got %q, want %q", dst.Field, "stringer:n")
+		}
+	})
+
+	t.Run("Valuer []byte before JSON", func(t *testing.T) {
+		src := struct {
+			Field valuerOnly
+		}{Field: valuerOnly{Name: "n"}}
+		var dst struct{ Field string }
+		if err := copier.Copy(&dst, src); err != nil {
+			t.Fatal(err)
+		}
+		if dst.Field != "valuer:n" {
+			t.Fatalf("got %q, want %q", dst.Field, "valuer:n")
+		}
+	})
+
+	t.Run("pointer receiver Valuer on non-addressable source", func(t *testing.T) {
+		src := struct {
+			Field pointerValuerOnly
+		}{Field: pointerValuerOnly{Name: "n"}}
+		var dst struct{ Field string }
+		if err := copier.Copy(&dst, src); err != nil {
+			t.Fatal(err)
+		}
+		if dst.Field != "pointer-valuer:n" {
+			t.Fatalf("got %q, want %q", dst.Field, "pointer-valuer:n")
+		}
+	})
+
+	t.Run("named byte slice Valuer value", func(t *testing.T) {
+		src := struct {
+			Field rawValuer
+		}{Field: rawValuer("raw-value")}
+		var dst struct{ Field string }
+		if err := copier.Copy(&dst, src); err != nil {
+			t.Fatal(err)
+		}
+		if dst.Field != "raw-value" {
+			t.Fatalf("got %q, want %q", dst.Field, "raw-value")
+		}
+	})
+}
+
+func TestSQLNullStringStructStringRoundTrip(t *testing.T) {
+	type Src struct {
+		Value sql.NullString
+	}
+	type Dst struct {
+		Value string
+	}
+	src := Src{Value: sql.NullString{String: "hello", Valid: true}}
+	var str Dst
+	if err := copier.Copy(&str, &src); err != nil {
+		t.Fatal(err)
+	}
+	if str.Value != "hello" {
+		t.Fatalf("got %q, want %q", str.Value, "hello")
+	}
+
+	var back Src
+	if err := copier.Copy(&back, &str); err != nil {
+		t.Fatal(err)
+	}
+	if !back.Value.Valid || back.Value.String != "hello" {
+		t.Fatalf("unexpected round trip value: %+v", back.Value)
 	}
 }
 
